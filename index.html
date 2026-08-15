@@ -156,7 +156,7 @@ const CFG = window.VILASTAY_CONFIG;
 const $app = document.getElementById('app');
 const $toast = document.getElementById('toast');
 let sb = null;
-const S = { session:null, props:[], propId:null, view:'dash', subtab:'checkin', cache:{} };
+const S = { session:null, props:[], propId:null, view:'dash', subtab:'checkin', cache:{}, passwordRecovery:false };
 
 const MESES=['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
 const DOW=['DOM','SEG','TER','QUA','QUI','SEX','SÁB'];
@@ -232,8 +232,13 @@ async function boot(){
   sb=supabase.createClient(CFG.SUPABASE_URL,CFG.SUPABASE_ANON_KEY);
   const {data:{session}}=await sb.auth.getSession();
   S.session=session;
-  sb.auth.onAuthStateChange((_e,s)=>{S.session=s;s?start():renderLogin()});
-  S.session?start():renderLogin();
+  sb.auth.onAuthStateChange((e,s)=>{
+    S.session=s;
+    if(e==='PASSWORD_RECOVERY'){S.passwordRecovery=true;renderResetPassword();return}
+    if(S.passwordRecovery)return; // não sai da tela de nova senha por causa de outros eventos
+    s?start():renderLogin();
+  });
+  if(!S.passwordRecovery)S.session?start():renderLogin();
 }
 
 function renderLogin(){
@@ -244,6 +249,7 @@ function renderLogin(){
     <div class="err" id="li-err"></div>
     <button class="btn btn-honey btn-block" id="li-go">Entrar</button>
     <button class="btn btn-outline btn-block" id="li-signup" style="margin-top:10px">Criar minha conta</button>
+    <button class="btn btn-block" id="li-forgot" style="margin-top:10px;background:none;color:var(--dim);font-size:13.5px;padding:6px">Esqueci minha senha</button>
     <p class="small muted" style="text-align:center;margin-top:12px">Novo por aqui? Crie sua conta e gerencie seus próprios imóveis — cada anfitrião só vê os seus.</p>
   </div></div>`;
   const go=async()=>{
@@ -265,6 +271,53 @@ function renderLogin(){
     else $err.textContent='Conta criada. Confirme pelo link enviado ao seu e-mail para entrar.';
   });
   document.getElementById('li-pass').addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+  document.getElementById('li-forgot').addEventListener('click',()=>{
+    const emailAtual=document.getElementById('li-email').value.trim();
+    openModal(`
+      <div class="close-row"><h3>Esqueci minha senha</h3><button class="x">✕</button></div>
+      <p class="small muted">Informe seu e-mail. Vamos enviar um link para você criar uma senha nova.</p>
+      <label>E-mail</label><input id="fg-email" type="email" value="${esc(emailAtual)}">
+      <div class="err" id="fg-err"></div>
+      <button class="btn btn-honey btn-block" id="fg-send" style="margin-top:18px">Enviar link de recuperação</button>`);
+    document.getElementById('fg-send').addEventListener('click',async()=>{
+      const email=document.getElementById('fg-email').value.trim();
+      const $err=document.getElementById('fg-err');$err.textContent='';
+      if(!email){$err.textContent='Informe o e-mail.';return}
+      const btn=document.getElementById('fg-send');btn.disabled=true;btn.textContent='Enviando…';
+      const redirectTo=location.origin+location.pathname;
+      const {error}=await sb.auth.resetPasswordForEmail(email,{redirectTo});
+      if(error){btn.disabled=false;btn.textContent='Enviar link de recuperação';$err.textContent='Não foi possível enviar: '+error.message;return}
+      closeModal();
+      toast('Link enviado! Confira seu e-mail.');
+    });
+  });
+}
+
+/* ---------- Nova senha (após clicar no link do e-mail de recuperação) ---------- */
+function renderResetPassword(){
+  $app.innerHTML=`<div class="login"><div class="box">
+    <div class="brand"><span class="mark"></span><span class="name">${esc(CFG.BRAND)}</span><span class="sub">Definir nova senha</span></div>
+    <label>Nova senha</label><input id="rp-pass" type="password" autocomplete="new-password" placeholder="Mínimo 6 caracteres">
+    <label>Confirme a nova senha</label><input id="rp-pass2" type="password" autocomplete="new-password">
+    <div class="err" id="rp-err"></div>
+    <button class="btn btn-honey btn-block" id="rp-save">Salvar nova senha</button>
+  </div></div>`;
+  const save=async()=>{
+    const p1=document.getElementById('rp-pass').value;
+    const p2=document.getElementById('rp-pass2').value;
+    const $err=document.getElementById('rp-err');$err.textContent='';
+    if(p1.length<6){$err.textContent='A senha precisa ter 6+ caracteres.';return}
+    if(p1!==p2){$err.textContent='As senhas não coincidem.';return}
+    const btn=document.getElementById('rp-save');btn.disabled=true;btn.textContent='Salvando…';
+    const {error}=await sb.auth.updateUser({password:p1});
+    if(error){btn.disabled=false;btn.textContent='Salvar nova senha';$err.textContent='Erro: '+error.message;return}
+    toast('Senha atualizada! Entrando…');
+    history.replaceState(null,'',location.pathname);
+    S.passwordRecovery=false;
+    start();
+  };
+  document.getElementById('rp-save').addEventListener('click',save);
+  document.getElementById('rp-pass2').addEventListener('keydown',e=>{if(e.key==='Enter')save()});
 }
 
 async function start(){
