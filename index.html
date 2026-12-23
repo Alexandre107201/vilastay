@@ -533,8 +533,11 @@ async function viewResv(){
     <div class="fab-row">
       <button class="btn btn-honey" id="new-r">+ Nova reserva</button>
       ${p&&p.ical_url?'<button class="btn btn-outline" id="sync-ical">⟳ Sincronizar Airbnb</button>':''}
+      <button class="btn btn-outline" id="import-csv">📥 Importar CSV Airbnb</button>
+      <input type="file" id="import-csv-input" accept=".csv" style="display:none">
     </div>
     ${!p||!p.ical_url?'<p class="small muted" style="margin:-6px 0 12px">Dica: cadastre a URL do calendário iCal do Airbnb na aba Imóvel para importar reservas automaticamente.</p>':''}
+    <p class="small muted" style="margin:-6px 0 12px">Para conciliar valores de pagamentos: Airbnb → Ganhos → Relatórios → "Visualizar todas pagas" → "Exportar CSV" → "Baixar CSV", depois clique em "Importar CSV Airbnb" acima.</p>
     ${res.length?res.map(r=>{const[cls,lbl]=status(r);return `
       <div class="card resv">
         <div class="head"><b>${esc(r.guest_name)}</b><span class="pill ${cls}">${lbl}</span></div>
@@ -550,6 +553,11 @@ async function viewResv(){
       </div>`}).join(''):`<div class="card muted" style="text-align:center;padding:30px">Nenhuma reserva ainda.<br>Crie a primeira ou sincronize com o Airbnb.</div>`}`;
   document.getElementById('new-r').addEventListener('click',()=>resvForm(null));
   const sy=document.getElementById('sync-ical');if(sy)sy.addEventListener('click',()=>syncIcal(sy));
+  document.getElementById('import-csv').addEventListener('click',()=>document.getElementById('import-csv-input').click());
+  document.getElementById('import-csv-input').addEventListener('change',e=>{
+    const f=e.target.files&&e.target.files[0];e.target.value='';
+    if(f)importAirbnbCsv(f);
+  });
   $view().querySelectorAll('[data-edit]').forEach(b=>b.addEventListener('click',()=>resvForm(res.find(r=>r.id===b.dataset.edit))));
   $view().querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',async()=>{
     if(!confirm('Excluir esta reserva? O link do hóspede deixará de funcionar.'))return;
@@ -666,6 +674,136 @@ async function syncIcal(btn){
     btn.disabled=false;btn.textContent='⟳ Sincronizar Airbnb';
     toast('Falha ao acessar o calendário. Tente de novo.');
   }
+}
+
+/* ---------- Importar CSV de pagamentos do Airbnb ---------- */
+/* Formato: Airbnb → Ganhos → Relatórios → "Visualizar todas pagas" → "Exportar CSV".
+   Cada reserva pode ter várias linhas com o mesmo "Código de confirmação"
+   (parcelas, ajustes). O valor da reserva é a soma das linhas Tipo="Reserva"
+   e Tipo="Ajuste" (NUNCA soma "Ajuste de Resolução" nem "Payout"). */
+function parseCSVText(text){
+  const rows=[];let row=[],field='',q=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){
+      if(c==='"'){if(text[i+1]==='"'){field+='"';i++}else q=false}
+      else field+=c;
+    }else{
+      if(c==='"')q=true;
+      else if(c===','){row.push(field);field=''}
+      else if(c==='\r'){/*skip*/}
+      else if(c==='\n'){row.push(field);rows.push(row);row=[];field=''}
+      else field+=c;
+    }
+  }
+  if(field.length||row.length){row.push(field);rows.push(row)}
+  return rows.filter(r=>r.length>1||r[0]!=='');
+}
+function airbnbValorBR(s){
+  if(!s)return 0;
+  s=s.trim();const neg=s.startsWith('-');if(neg)s=s.slice(1);
+  let v;
+  if(s.includes(',')&&s.includes('.'))v=parseFloat(s.replace(/\./g,'').replace(',','.'));
+  else if(s.includes(','))v=parseFloat(s.replace(',','.'));
+  else v=parseFloat(s)||0;
+  return neg?-v:v;
+}
+function airbnbDataIso(s){
+  const m=/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec((s||'').trim());
+  if(!m)return null;
+  const[,mo,da,yr]=m;
+  return yr+'-'+String(+mo).padStart(2,'0')+'-'+String(+da).padStart(2,'0');
+}
+function parseAirbnbCsv(text){
+  const rows=parseCSVText(text.replace(/^\uFEFF/,''));
+  if(!rows.length)throw new Error('arquivo vazio');
+  const header=rows[0];
+  const idx=header.indexOf.bind(header);
+  const iCode=idx('Código de confirmação'),iTipo=idx('Tipo'),iHospede=idx('Hóspede'),
+        iIn=idx('Data de início'),iOut=idx('Data de término'),iValor=idx('Valor');
+  if(iCode<0||iTipo<0||iValor<0)throw new Error('colunas esperadas não encontradas — exporte pelo Airbnb (Ganhos → Relatórios → Visualizar todas pagas → Exportar CSV)');
+  const groups={};
+  for(const r of rows.slice(1)){
+    const code=r[iCode];if(!code)continue;
+    (groups[code]=groups[code]||[]).push(r);
+  }
+  const bookings=[];
+  for(const code in groups){
+    const rs=groups[code];
+    const reservaRows=rs.filter(r=>r[iTipo]==='Reserva');
+    if(!reservaRows.length)continue;
+    const first=reservaRows[0];
+    let value=0,resolucao=0;
+    for(const r of rs){
+      if(r[iTipo]==='Reserva'||r[iTipo]==='Ajuste')value+=airbnbValorBR(r[iValor]);
+      else if(r[iTipo]==='Ajuste de Resolução')resolucao+=airbnbValorBR(r[iValor]);
+    }
+    bookings.push({
+      confirmation_code:code,
+      guest:(first[iHospede]||'').trim(),
+      check_in:airbnbDataIso(first[iIn]),
+      check_out:airbnbDataIso(first[iOut]),
+      value:Math.round(value*100)/100,
+      resolucao:Math.round(resolucao*100)/100,
+    });
+  }
+  bookings.sort((a,b)=>(a.check_in||'').localeCompare(b.check_in||''));
+  return bookings;
+}
+function buildReconcilePlan(bookings,existing){
+  const byCode={};for(const r of existing)if(r.confirmation_code)byCode[r.confirmation_code]=r;
+  const byDates={};
+  for(const r of existing){const k=r.check_in+'|'+r.check_out;(byDates[k]=byDates[k]||[]).push(r)}
+  const fill=[],add=[],differs=[],dupes=[],ok=[];
+  for(const b of bookings){
+    let match=byCode[b.confirmation_code];
+    if(!match){
+      const cands=(byDates[b.check_in+'|'+b.check_out]||[]).filter(c=>!c.confirmation_code||c.confirmation_code===b.confirmation_code);
+      if(cands.length===1)match=cands[0];
+      else if(cands.length>1){dupes.push({b,cands});continue}
+    }
+    if(!match)add.push(b);
+    else if(match.total_amount==null)fill.push({b,match});
+    else if(Math.abs(parseFloat(match.total_amount)-b.value)<0.01)ok.push({b,match});
+    else differs.push({b,match});
+  }
+  return{fill,add,differs,dupes,ok};
+}
+async function importAirbnbCsv(file){
+  let bookings;
+  try{bookings=parseAirbnbCsv(await file.text())}
+  catch(e){toast('Erro ao ler o CSV: '+e.message);return}
+  if(!bookings.length){toast('Nenhuma reserva encontrada no CSV');return}
+  const{data:existing}=await sb.from('reservations').select('id,guest_name,check_in,check_out,total_amount,confirmation_code').eq('property_id',S.propId);
+  showImportPlanModal(buildReconcilePlan(bookings,existing||[]));
+}
+function showImportPlanModal(plan){
+  const{fill,add,differs,dupes,ok}=plan;
+  const fmt=v=>'R$'+Number(v).toFixed(2).replace('.',',');
+  const section=(title,items,render)=>items.length?`<h4 style="margin:14px 0 6px">${esc(title)} (${items.length})</h4><div class="small" style="max-height:160px;overflow:auto;display:flex;flex-direction:column;gap:4px">${items.map(render).join('')}</div>`:'';
+  openModal(`
+    <div class="close-row"><h3>Importar CSV do Airbnb</h3><button class="x">✕</button></div>
+    ${section('Preencher valor',fill,x=>`<div>${esc(x.match.guest_name)} → ${fmt(x.b.value)}</div>`)}
+    ${section('Novas reservas',add,x=>`<div>${esc(x.guest)} · ${fmtBR(x.check_in)}→${fmtBR(x.check_out)} · ${fmt(x.value)}${x.resolucao?' ⚠️ teve ajuste de resolução':''}</div>`)}
+    ${section('Diferem do extrato (não serão alteradas)',differs,x=>`<div>${esc(x.match.guest_name)}: Vila Stay ${fmt(x.match.total_amount)} vs extrato ${fmt(x.b.value)}</div>`)}
+    ${section('Possíveis duplicatas (revisar manualmente)',dupes,x=>`<div>${esc(x.b.guest)}: ${x.cands.length} registros nas mesmas datas</div>`)}
+    <p class="small muted" style="margin-top:10px">Já conciliadas sem alteração: ${ok.length}. Nada é excluído automaticamente — duplicatas e diferenças ficam só sinalizadas aqui.</p>
+    ${fill.length||add.length?`<button class="btn btn-honey btn-block" id="apply-import" style="margin-top:16px">Aplicar ${fill.length} preenchimento(s) e ${add.length} nova(s) reserva(s)</button>`:'<p class="small muted" style="margin-top:10px">Nada para aplicar automaticamente.</p>'}`);
+  const btn=document.getElementById('apply-import');
+  if(btn)btn.addEventListener('click',async()=>{
+    btn.disabled=true;btn.textContent='Aplicando…';
+    for(const{b,match}of fill){
+      await sb.from('reservations').update({total_amount:b.value,confirmation_code:b.confirmation_code}).eq('id',match.id);
+    }
+    for(const b of add){
+      let notes='Importado do extrato Airbnb.';
+      if(b.resolucao)notes+=` Atenção: Ajuste de Resolução de ${fmt(b.resolucao)} — verificar se o valor foi de fato recebido.`;
+      await sb.from('reservations').insert({property_id:S.propId,guest_name:b.guest,check_in:b.check_in,check_out:b.check_out,total_amount:b.value,confirmation_code:b.confirmation_code,source:'historico',notes});
+    }
+    closeModal();
+    toast(`${fill.length} preenchida(s), ${add.length} nova(s)`);
+    viewResv();
+  });
 }
 
 /* ---------- Guia (conteúdo do portal) ---------- */
